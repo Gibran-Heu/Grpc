@@ -61,7 +61,7 @@ int ConnectionPool::borrow(int timeout_ms)
     if (fd == -1)
         return -1;
 
-    m_cur_size++; // 活跃数+1
+    m_cur_size++;
     return fd;
 }
 

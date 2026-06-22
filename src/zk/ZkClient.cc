@@ -1,55 +1,82 @@
 #include "ZkClient.h"
 #include "RpcApplication.h"
 #include "RpcLogger.h"
-#include <mutex>
-#include <condition_variable>
 
-std::mutex cv_mutex;        // 全局锁，保护 is_connected 的线程安全
-std::condition_variable cv; // 条件变量，用于主线程等待连接完成
-bool is_connected = false;  // 标记 ZooKeeper 是否连接成功
-
-// 全局 watcher 回调，由 ZK 后台线程调用
 void watcher_global(zhandle_t *zh, int type, int state, const char *path, void *watcherCtx)
 {
+    ZkClient *client = static_cast<ZkClient *>(watcherCtx);
+
     if (type == ZOO_SESSION_EVENT)
-    { // 会话级别事件
+    {
         if (state == ZOO_CONNECTED_STATE)
-        { // 连接成功
-            std::lock_guard<std::mutex> lock(cv_mutex);
-            is_connected = true;
+        {
+            std::lock_guard<std::mutex> lock(client->m_cv_mutex);
+            client->m_connected = true;
+        }
+        else if (state == ZOO_EXPIRED_SESSION_STATE)
+        {
+            // session 过期：旧句柄失效，重建 session 并重新注册节点
+            RpcLogger::Warn("ZK session expired, reconnecting...");
+            client->Reconnect();
+            return;
         }
     }
-    cv.notify_all(); // 通知主线程去检查条件
+    client->m_cv.notify_all();
 }
 
-ZkClient::ZkClient() : m_zhandle(nullptr) {}
+ZkClient::ZkClient() : m_zhandle(nullptr), m_connected(false) {}
 
 ZkClient::~ZkClient()
 {
     if (m_zhandle != nullptr)
     {
         zookeeper_close(m_zhandle);
+        m_zhandle = nullptr;
     }
 }
 
-// 启动并连接 ZK 服务器
-void ZkClient::Start()
+void ZkClient::Connect()
 {
     std::string host = RpcApplication::GetInstance().GetConfig().Load("zookeeperip");
     std::string port = RpcApplication::GetInstance().GetConfig().Load("zookeeperport");
     std::string connstr = host + ":" + port;
 
-    m_zhandle = zookeeper_init(connstr.c_str(), watcher_global, 6000, nullptr, nullptr, 0);
+    m_zhandle = zookeeper_init(connstr.c_str(), watcher_global, 6000, nullptr, this, 0);
     if (m_zhandle == nullptr)
     {
         RpcLogger::Error("zookeeper_init error");
         exit(EXIT_FAILURE);
     }
 
-    std::unique_lock<std::mutex> lock(cv_mutex);
-    cv.wait(lock, []
-            { return is_connected; });
-    RpcLogger::Info("zookeeper_init success");
+    std::unique_lock<std::mutex> lock(m_cv_mutex);
+    m_cv.wait(lock, [this] { return m_connected; });
+    RpcLogger::Info("zookeeper connect success");
+}
+
+void ZkClient::Start()
+{
+    Connect();
+}
+
+void ZkClient::Reconnect()
+{
+    if (m_zhandle != nullptr)
+    {
+        zookeeper_close(m_zhandle);
+        m_zhandle = nullptr;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(m_cv_mutex);
+        m_connected = false;
+    }
+
+    RpcLogger::Info("ZK reconnecting...");
+    Connect();
+    RpcLogger::Info("ZK reconnect success");
+
+    if (m_reconnect_cb)
+        m_reconnect_cb();
 }
 
 void ZkClient::Create(const char *path, const char *data, int datalen, int state)
@@ -58,12 +85,11 @@ void ZkClient::Create(const char *path, const char *data, int datalen, int state
     int bufferlen = sizeof(path_buffer);
 
     int flag = zoo_exists(m_zhandle, path, 0, nullptr);
-    // 只在节点不存在的时候创建
-    if (flag == ZNONODE) // 节点不存在
+    if (flag == ZNONODE)
     {
         flag = zoo_create(m_zhandle, path, data, datalen,
                           &ZOO_OPEN_ACL_UNSAFE, state, path_buffer, bufferlen);
-        if (flag == ZOK) // 操作成功
+        if (flag == ZOK)
         {
             RpcLogger::Info(std::string("znode create success, path: ") + path);
         }

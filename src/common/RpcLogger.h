@@ -118,12 +118,16 @@ private:
         {
             {
                 std::lock_guard<std::mutex> lock(mutex_);
+                // 有界队列：超过上限直接丢弃，保护业务线程不被日志拖慢，防止 OOM
+                if (queue_.size() >= kMaxQueueSize)
+                    return;
                 queue_.push(msg);
             }
             cv_.notify_one();
         }
 
     private:
+        static constexpr size_t kMaxQueueSize = 100000; // 最多缓冲 10 万条，约 100MB
         std::queue<std::string> queue_;
         std::mutex mutex_;
         std::condition_variable cv_;
@@ -138,7 +142,6 @@ private:
                 cv_.wait(lock, [this]
                          { return !queue_.empty() || stop_.load(); });
 
-                // 把队列里现有的消息全部取出写完
                 while (!queue_.empty())
                 {
                     std::string msg = queue_.front();
@@ -148,7 +151,6 @@ private:
                     lock.lock();
                 }
 
-                // 队列清空后，如果收到退出信号则退出
                 if (stop_.load())
                     break;
             }

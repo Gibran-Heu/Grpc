@@ -29,12 +29,21 @@ private:
     struct ServiceInfo
     {
         google::protobuf::Service *service_; // 不持有所有权，生命周期由调用方保证
-
         std::unordered_map<std::string, const google::protobuf::MethodDescriptor *> method_map_;
     };
 
     // NotifyService() 写入，Run() 之后只读，无需加锁
     std::unordered_map<std::string, ServiceInfo> service_map_;
+
+    // ZkClient 持久持有（Run() 期间一直存活），session 过期重连后需要重新注册节点
+    ZkClient zkCli_;
+
+    // ip:port 缓存，RegisterZkNodes() 重连后重新注册时用
+    std::string m_ip_;
+    uint16_t    m_port_ = 0;
+
+    // 将 ZK 节点注册逻辑抽成独立函数，供 Run() 首次调用 和 session 过期后重连回调复用
+    void RegisterZkNodes();
 
     void OnConnection(const muduo::net::TcpConnectionPtr &conn);
 

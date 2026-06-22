@@ -28,12 +28,31 @@ void RpcProvider::NotifyService(google::protobuf::Service *service)
     RpcLogger::Info("load rpc service name: " + service_name);
 }
 
+void RpcProvider::RegisterZkNodes()
+{
+    for (auto &sp : service_map_)
+    {
+        std::string service_path = "/" + sp.first;
+        zkCli_.Create(service_path.c_str(), nullptr, 0);
+
+        // 每个方法对应一个临时节点，值为 "ip:port"，服务下线后节点自动删除
+        for (auto &mp : sp.second.method_map_)
+        {
+            std::string method_path = service_path + "/" + mp.first;
+            char method_path_data[128] = {0};
+            sprintf(method_path_data, "%s:%d", m_ip_.c_str(), m_port_);
+            zkCli_.Create(method_path.c_str(), method_path_data, strlen(method_path_data), ZOO_EPHEMERAL);
+        }
+    }
+    RpcLogger::Info("ZK nodes registered for ip: " + m_ip_ + " port: " + std::to_string(m_port_));
+}
+
 void RpcProvider::Run()
 {
-    std::string ip = RpcApplication::GetInstance().GetConfig().Load("rpcserverip");
-    uint16_t port = static_cast<uint16_t>(atoi(RpcApplication::GetInstance().GetConfig().Load("rpcserverport").c_str()));
+    m_ip_   = RpcApplication::GetInstance().GetConfig().Load("rpcserverip");
+    m_port_ = static_cast<uint16_t>(atoi(RpcApplication::GetInstance().GetConfig().Load("rpcserverport").c_str()));
 
-    muduo::net::InetAddress address(ip, port);
+    muduo::net::InetAddress address(m_ip_, m_port_);
     auto server = std::make_shared<muduo::net::TcpServer>(&event_loop_, address, "RpcProvider");
 
     server->setConnectionCallback(std::bind(&RpcProvider::OnConnection, this, std::placeholders::_1));
@@ -43,32 +62,14 @@ void RpcProvider::Run()
                                          std::placeholders::_3));
     server->setThreadNum(4);
 
-    // ZooKeeper注册
-    ZkClient zkCli;
-    zkCli.Start();
+    zkCli_.SetReconnectCallback([this]() { RegisterZkNodes(); });
+    zkCli_.Start();
+    RegisterZkNodes();
 
-    // 遍历所有服务，注册服务节点（永久）和方法节点（临时）到 ZooKeeper
-    for (auto &sp : service_map_)
-    {
-        // 服务名目录节点，永久存在，例如 "/UserServiceRpc"
-        std::string service_path = "/" + sp.first;
-        zkCli.Create(service_path.c_str(), nullptr, 0);
-
-        // 每个方法对应一个临时节点，值为 "ip:port"，服务下线后自动删除
-        for (auto &mp : sp.second.method_map_)
-        {
-            std::string method_path = service_path + "/" + mp.first; // "/UserServiceRpc/Login"
-            char method_path_data[128] = {0};
-            sprintf(method_path_data, "%s:%d", ip.c_str(), port); // "127.0.0.1:8080"
-            zkCli.Create(method_path.c_str(), method_path_data, strlen(method_path_data), ZOO_EPHEMERAL);
-        }
-    }
-
-    // 打印日志
-    RpcLogger::Info("RpcProvider start service at ip: " + ip + " port: " + std::to_string(port));
+    RpcLogger::Info("RpcProvider start service at ip: " + m_ip_ + " port: " + std::to_string(m_port_));
 
     server->start();
-    event_loop_.loop(); // 进入事件循环
+    event_loop_.loop();
 }
 
 void RpcProvider::OnConnection(const muduo::net::TcpConnectionPtr &conn)
@@ -79,41 +80,37 @@ void RpcProvider::OnConnection(const muduo::net::TcpConnectionPtr &conn)
     }
 }
 
-// 每次收到数据都会触发；
 void RpcProvider::OnMessage(const muduo::net::TcpConnectionPtr &conn, muduo::net::Buffer *buffer, muduo::Timestamp receive_time)
 {
     while (buffer->readableBytes() >= 4)
     {
-        // 读 total_len
+        // 读 total_len（不消耗，先 peek 判断是否数据足够）
         uint32_t total_len = 0;
         std::memcpy(&total_len, buffer->peek(), 4);
         total_len = ntohl(total_len);
 
-        // 数据不完整
         if (buffer->readableBytes() < 4 + total_len)
         {
             break;
         }
         buffer->retrieve(4); // 消耗掉 total_len 字段
-
         // 读 header_len
         uint32_t header_len = 0;
         std::memcpy(&header_len, buffer->peek(), 4);
         header_len = ntohl(header_len);
         buffer->retrieve(4); // 消耗掉 header_len 字段
 
-        // 读 header 字符串和 args 字符串
-        // header
+        // 读 header body
         std::string rpc_header_str(buffer->peek(), header_len);
         buffer->retrieve(header_len);
-        // args
+
+        // 读 args
         uint32_t args_size = total_len - 4 - header_len;
         std::string args_str(buffer->peek(), args_size);
         buffer->retrieve(args_size);
 
         // ParseFromString 解析 header
         Grpc::RpcHeader rpc_header;
-        // 解析失败
         if (!rpc_header.ParseFromString(rpc_header_str))
         {
             RpcLogger::Error("rpc header parse error");
@@ -122,7 +119,6 @@ void RpcProvider::OnMessage(const muduo::net::TcpConnectionPtr &conn, muduo::net
         std::string service_name = rpc_header.service_name();
         std::string method_name = rpc_header.method_name();
 
-        // 查 service_map_
         // 查服务
         auto it = service_map_.find(service_name);
         if (it == service_map_.end())
@@ -139,11 +135,9 @@ void RpcProvider::OnMessage(const muduo::net::TcpConnectionPtr &conn, muduo::net
             return;
         }
 
-        // 取出 service 对象和 method 描述符
         google::protobuf::Service *service = it->second.service_;
         const google::protobuf::MethodDescriptor *method = mit->second;
 
-        // 反射创建 request/response，解析 args
         google::protobuf::Message *request = service->GetRequestPrototype(method).New();
         if (!request->ParseFromString(args_str))
         {
@@ -152,10 +146,9 @@ void RpcProvider::OnMessage(const muduo::net::TcpConnectionPtr &conn, muduo::net
         }
         google::protobuf::Message *response = service->GetResponsePrototype(method).New();
 
-        // NewCallback + CallMethod
         google::protobuf::Closure *done = google::protobuf::NewCallback<RpcProvider,
                                                                         const muduo::net::TcpConnectionPtr &,
-                                                                        google::protobuf::Message *>(this, // 绑定的对象
+                                                                        google::protobuf::Message *>(this,
                                                                                                      &RpcProvider::SendRpcResponse,
                                                                                                      conn, response);
         service->CallMethod(method, nullptr, request, response, done);
@@ -164,7 +157,6 @@ void RpcProvider::OnMessage(const muduo::net::TcpConnectionPtr &conn, muduo::net
 
 void RpcProvider::SendRpcResponse(const muduo::net::TcpConnectionPtr &conn, google::protobuf::Message *response)
 {
-    // 发送RPC响应给客户端
     std::string response_str;
     if (response->SerializeToString(&response_str))
     {

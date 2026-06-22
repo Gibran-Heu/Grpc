@@ -9,7 +9,13 @@ add_executable(Gserver
 )
 target_include_directories(Gserver PRIVATE
     ${CMAKE_CURRENT_BINARY_DIR}          # user.pb.h 生成位置
-    ${PROJECT_SOURCE_DIR}/src/include    # 框架头文件
+    ${PROJECT_SOURCE_DIR}/src/common
+    ${PROJECT_SOURCE_DIR}/src/channel
+    ${PROJECT_SOURCE_DIR}/src/provider
+    ${PROJECT_SOURCE_DIR}/src/filter
+    ${PROJECT_SOURCE_DIR}/src/pool
+    ${PROJECT_SOURCE_DIR}/src/zk
+    ${PROJECT_SOURCE_DIR}/src/proto
 )
 target_link_libraries(Gserver PRIVATE grpc_core ${LIBS})
 
@@ -20,6 +26,12 @@ add_executable(Gclient
 )
 target_include_directories(Gclient PRIVATE
     ${CMAKE_CURRENT_BINARY_DIR}
-    ${PROJECT_SOURCE_DIR}/src/include
+    ${PROJECT_SOURCE_DIR}/src/common
+    ${PROJECT_SOURCE_DIR}/src/channel
+    ${PROJECT_SOURCE_DIR}/src/provider
+    ${PROJECT_SOURCE_DIR}/src/filter
+    ${PROJECT_SOURCE_DIR}/src/pool
+    ${PROJECT_SOURCE_DIR}/src/zk
+    ${PROJECT_SOURCE_DIR}/src/proto
 )
 target_link_libraries(Gclient PRIVATE grpc_core ${LIBS})
